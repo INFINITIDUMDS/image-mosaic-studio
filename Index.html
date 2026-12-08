@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Image Mosaic Video Studio</title>
+<style>
+  :root { color-scheme: dark; --bg:#101216; --panel:#1a1e25; --line:#303743; --text:#edf1f7; --muted:#aab4c2; --accent:#8ab4ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 system-ui, sans-serif; }
+  main { max-width:1100px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { margin:0 0 6px; font-size:clamp(24px,4vw,34px); }
+  .sub { color:var(--muted); margin:0 0 22px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:14px; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px; }
+  h2 { font-size:17px; margin:0 0 12px; }
+  label { display:block; color:var(--muted); margin:10px 0 6px; }
+  input[type=file] { width:100%; color:var(--muted); }
+  input[type=range] { width:100%; }
+  button { border:0; border-radius:9px; padding:10px 14px; color:#10151e; background:var(--accent); font-weight:650; cursor:pointer; }
+  button:disabled { opacity:.4; cursor:not-allowed; }
+  button.secondary { color:var(--text); background:#303947; }
+  .actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:14px; }
+  .meta { color:var(--muted); font-size:13px; margin-top:8px; }
+  .preview { margin-top:14px; background:#050608; border:1px solid var(--line); border-radius:14px; overflow:hidden; }
+  canvas { display:block; width:100%; height:auto; }
+  .status { min-height:22px; color:var(--muted); font-size:13px; margin-top:10px; }
+  .row { display:flex; justify-content:space-between; gap:10px; color:var(--muted); font-size:13px; }
+  video { display:none; }
+  .note { color:var(--muted); font-size:13px; margin-top:14px; }
+  .pill { display:inline-block; border:1px solid var(--line); border-radius:999px; padding:3px 8px; color:var(--muted); font-size:12px; margin-left:6px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Image Mosaic Video Studio</h1>
+  <p class="sub">Turn a video into a moving mosaic made from your own collection of images.</p>
+
+  <div class="grid">
+    <section class="panel">
+      <h2>1. Choose your tile images</h2>
+      <label for="tiles">Upload multiple images</label>
+      <input id="tiles" type="file" accept="image/*" multiple>
+      <div id="tileInfo" class="meta">No tile images loaded yet.</div>
+      <p class="note">Use a varied collection of images. Each image becomes a tiny tile, selected according to how light or dark that part of the video is.</p>
+    </section>
+
+    <section class="panel">
+      <h2>2. Choose the source video</h2>
+      <label for="source">Upload a video (MP4, WebM, etc.)</label>
+      <input id="source" type="file" accept="video/*">
+      <div id="videoInfo" class="meta">No video loaded yet.</div>
+      <p class="note">The video is processed locally in your browser. Nothing is uploaded to a server.</p>
+    </section>
+
+    <section class="panel">
+      <h2>3. Mosaic settings</h2>
+      <label><span class="row"><span>Tile density</span><strong id="densityValue">60 columns</strong></span></label>
+      <input id="density" type="range" min="20" max="140" value="60">
+      <label><span class="row"><span>Tile spacing</span><strong id="gapValue">0 px</strong></span></label>
+      <input id="gap" type="range" min="0" max="3" value="0">
+      <label><span class="row"><span>Brightness matching</span><strong id="matchValue">100%</strong></span></label>
+      <input id="match" type="range" min="0" max="100" value="100">
+      <label><span class="row"><span>Playback speed</span><strong id="speedValue">1.0×</strong></span></label>
+      <input id="speed" type="range" min="25" max="200" value="100">
+    </section>
+  </div>
+
+  <div class="actions">
+    <button id="start" disabled>Play mosaic</button>
+    <button id="pause" class="secondary" disabled>Pause</button>
+    <button id="stop" class="secondary" disabled>Stop</button>
+    <button id="record" class="secondary" disabled>Record WebM</button>
+    <button id="downloadVideo" disabled>Download full video</button>
+  </div>
+
+  <div class="preview"><canvas id="screen" width="960" height="540"></canvas></div>
+  <div id="status" class="status">Upload tile images and a source video to begin.</div>
+  <p class="note">Tip: For a Bad Apple-style result, use a high-contrast black-and-white source video and a large set of varied tile images. Higher tile density looks more detailed but needs more processing power. Recording captures the mosaic preview in real time.</p>
+</main>
+
+<video id="video" playsinline crossorigin="anonymous"></video>
+<canvas id="sample" width="1" height="1" style="display:none"></canvas>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const video = $('video'), canvas = $('screen'), ctx = canvas.getContext('2d', {alpha:false});
+  const sample = $('sample'), sctx = sample.getContext('2d', {willReadFrequently:true});
+  let tiles = [], playing = false, raf = 0, lastDraw = 0, recorder = null, chunks = [];
+  let videoURL = null;
+
+  const status = msg => $('status').textContent = msg;
+  const luminance = (r,g,b) => 0.2126*r + 0.7152*g + 0.0722*b;
+
+  $('density').addEventListener('input', () => $('densityValue').textContent = $('density').value + ' columns');
+  $('gap').addEventListener('input', () => $('gapValue').textContent = $('gap').value + ' px');
+  $('match').addEventListener('input', () => $('matchValue').textContent = $('match').value + '%');
+  $('speed').addEventListener('input', () => {
+    $('speedValue').textContent = (Number($('speed').value)/100).toFixed(2).replace(/0+$/,'').replace(/\.$/,'') + '×';
+    video.playbackRate = Number($('speed').value)/100;
+  });
+
+  $('tiles').addEventListener('change', async e => {
+    tiles = [];
+    const files = [...e.target.files].filter(f => f.type.startsWith('image/'));
+    status('Loading tile images…');
+    for (const file of files) {
+      try {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        await new Promise((resolve, reject) => { img.onload=resolve; img.onerror=reject; img.src=url; });
+        const c = document.createElement('canvas'); c.width=24; c.height=24;
+        const cctx = c.getContext('2d', {willReadFrequently:true});
+        cctx.drawImage(img,0,0,24,24);
+        const data = cctx.getImageData(0,0,24,24).data;
+        let total=0, count=0;
+        for(let i=0;i<data.length;i+=4) if(data[i+3]>20){ total += luminance(data[i],data[i+1],data[i+2]); count++; }
+        tiles.push({img, lum: count ? total/count : 128, url});
+      } catch (_) {}
+    }
+    $('tileInfo').textContent = `${tiles.length} tile image${tiles.length===1?'':'s'} loaded.`;
+    updateButtons();
+    status(tiles.length ? 'Tile images ready. Load a source video.' : 'No usable images found. Try JPG, PNG or WebP files.');
+  });
+
+  $('source').addEventListener('change', e => {
+    const file = e.target.files[0];
+    if (!file) return;
+    stop();
+    if(videoURL) URL.revokeObjectURL(videoURL);
+    videoURL = URL.createObjectURL(file);
+    video.src = videoURL;
+    video.load();
+    video.onloadedmetadata = () => {
+      canvas.width = Math.min(1280, video.videoWidth || 960);
+      canvas.height = Math.round(canvas.width * (video.videoHeight || 540) / (video.videoWidth || 960));
+      $('videoInfo').textContent = `${video.videoWidth} × ${video.videoHeight} • ${Number.isFinite(video.duration) ? video.duration.toFixed(1)+' seconds' : 'duration unknown'}`;
+      drawFrame();
+      updateButtons();
+      status('Video ready. Press Play mosaic.');
+    };
+    video.onerror = () => status('Could not read this video. Try MP4 or WebM.');
+  });
+
+  function updateButtons() {
+    const ready = tiles.length > 0 && !!video.src && video.readyState >= 1;
+    $('start').disabled = !ready;
+    $('record').disabled = !ready || !('MediaRecorder' in window);
+    $('downloadVideo').disabled = !ready || !('MediaRecorder' in window);
+    $('pause').disabled = !playing;
+    $('stop').disabled = !ready;
+  }
+
+  function chooseTile(target) {
+    let best = tiles[0], distance = Infinity;
+    for(const tile of tiles) {
+      const d = Math.abs(tile.lum-target);
+      if(d < distance) { distance=d; best=tile; }
+    }
+    return best;
+  }
+
+  function drawFrame() {
+    if(!video.videoWidth || !tiles.length) return;
+    const cols = Number($('density').value);
+    const rows = Math.max(1, Math.round(cols * canvas.height / canvas.width));
+    sample.width = cols; sample.height = rows;
+    sctx.drawImage(video,0,0,cols,rows);
+    const pixels = sctx.getImageData(0,0,cols,rows).data;
+    const gap = Number($('gap').value);
+    const cellW = canvas.width/cols, cellH = canvas.height/rows;
+    ctx.fillStyle = '#050505'; ctx.fillRect(0,0,canvas.width,canvas.height);
+    const strength = Number($('match').value)/100;
+    for(let y=0;y<rows;y++) for(let x=0;x<cols;x++) {
+      const i=(y*cols+x)*4;
+      const lum=luminance(pixels[i],pixels[i+1],pixels[i+2]);
+      const target=128+(lum-128)*strength;
+      const tile=chooseTile(target);
+      const dx=x*cellW+gap/2, dy=y*cellH+gap/2;
+      ctx.drawImage(tile.img,dx,dy,Math.max(0,cellW-gap),Math.max(0,cellH-gap));
+    }
+  }
+
+  function tick(now) {
+    if(!playing) return;
+    if(now-lastDraw > 30) { drawFrame(); lastDraw=now; }
+    if(video.ended) { playing=false; updateButtons(); status('Video finished. Press Play mosaic to replay.'); return; }
+    raf=requestAnimationFrame(tick);
+  }
+
+  async function play() {
+    if(!tiles.length || !video.src) return;
+    if(video.ended) video.currentTime=0;
+    video.playbackRate=Number($('speed').value)/100;
+    try { await video.play(); playing=true; updateButtons(); status('Playing mosaic…'); raf=requestAnimationFrame(tick); }
+    catch(err) { status('Playback could not start. Tap Play again.'); }
+  }
+  function pause() {
+    video.pause(); playing=false; cancelAnimationFrame(raf); drawFrame(); updateButtons(); status('Paused.');
+  }
+  function stop() {
+    video.pause(); playing=false; cancelAnimationFrame(raf);
+    if(video.readyState>=1) video.currentTime=0;
+    drawFrame(); updateButtons();
+    if($('status')) status('Stopped.');
+  }
+
+  $('start').addEventListener('click', play);
+  $('pause').addEventListener('click', pause);
+  $('stop').addEventListener('click', stop);
+
+
+  $('downloadVideo').addEventListener('click', async () => {
+    if(!tiles.length || !video.src || !('MediaRecorder' in window)) return;
+    if(recorder && recorder.state === 'recording') {
+      status('A recording is already in progress.');
+      return;
+    }
+    video.pause();
+    video.currentTime = 0;
+    await new Promise(resolve => {
+      if(video.readyState >= 2) resolve();
+      else video.addEventListener('loadeddata', resolve, {once:true});
+    });
+    drawFrame();
+    const stream = canvas.captureStream(30);
+    chunks = [];
+    let mime = 'video/webm;codecs=vp9';
+    if(!MediaRecorder.isTypeSupported(mime)) mime = 'video/webm';
+    try { recorder = new MediaRecorder(stream, {mimeType:mime}); }
+    catch(e) { status('Recording is not supported in this browser.'); return; }
+    recorder.ondataavailable = e => { if(e.data.size) chunks.push(e.data); };
+    recorder.onstop = () => {
+      const blob = new Blob(chunks, {type:'video/webm'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = 'image-mosaic-video.webm'; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      $('downloadVideo').textContent = 'Download full video';
+      status('Your mosaic video has been downloaded.');
+    };
+    recorder.start();
+    $('downloadVideo').textContent = 'Rendering…';
+    status('Rendering the full mosaic video. Keep this tab open until the download starts.');
+    video.playbackRate = Number($('speed').value)/100;
+    try {
+      await video.play();
+      playing = true; updateButtons(); lastDraw = 0;
+      raf = requestAnimationFrame(tick);
+      video.addEventListener('ended', () => {
+        playing = false; cancelAnimationFrame(raf);
+        if(recorder && recorder.state === 'recording') recorder.stop();
+        updateButtons();
+      }, {once:true});
+    } catch(e) {
+      if(recorder && recorder.state === 'recording') recorder.stop();
+      playing = false; updateButtons();
+      status('Could not start video playback. Try again.');
+    }
+  });
+
+  $('record').addEventListener('click', () => {
+    if(recorder && recorder.state==='recording') { recorder.stop(); $('record').textContent='Record WebM'; return; }
+    const stream=canvas.captureStream(30);
+    chunks=[];
+    let mime='video/webm;codecs=vp9';
+    if(!MediaRecorder.isTypeSupported(mime)) mime='video/webm';
+    try { recorder=new MediaRecorder(stream,{mimeType:mime}); }
+    catch(e) { status('Recording is not supported in this browser.'); return; }
+    recorder.ondataavailable=e=>{ if(e.data.size) chunks.push(e.data); };
+    recorder.onstop=()=>{
+      const blob=new Blob(chunks,{type:'video/webm'});
+      const url=URL.createObjectURL(blob);
+      const a=document.createElement('a'); a.href=url; a.download='image-mosaic-video.webm'; a.click();
+      setTimeout(()=>URL.revokeObjectURL(url),1000);
+      status('Recording saved as image-mosaic-video.webm.');
+    };
+    recorder.start();
+    $('record').textContent='Stop recording';
+    status('Recording the canvas. Play the video, then stop recording when finished.');
+  });
+
+  video.addEventListener('seeked', drawFrame);
+  video.addEventListener('pause', () => { if(!playing) drawFrame(); });
+  updateButtons();
+})();
+</script>
+</body>
+      </html>
